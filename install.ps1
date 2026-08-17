@@ -31,41 +31,47 @@ function Download-File {
     if (Test-Path $Destination) { Remove-Item $Destination -Force -ErrorAction SilentlyContinue }
     Write-Host "    Downloading $Url" -ForegroundColor DarkGray
 
-    # PowerShell 5.1 can treat native stderr as a terminating error when
-    # $ErrorActionPreference is Stop. Keep curl's progress/errors out of the
-    # PowerShell error stream and inspect its exit code ourselves.
-    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
-    if ($curl) {
-        $curlLog = Join-Path $TempDir 'curl.log'
-        & curl.exe --fail --location --retry 5 --retry-delay 2 --connect-timeout 30 --max-time 900 --output $Destination $Url 2>$curlLog
-        $curlExit = $LASTEXITCODE
-        if ($curlExit -eq 0 -and (Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
-        if (Test-Path $curlLog) {
-            $curlError = (Get-Content $curlLog -Raw -ErrorAction SilentlyContinue).Trim()
-            if ($curlError) { Write-Host "    curl: $curlError" -ForegroundColor DarkGray }
-            Remove-Item $curlLog -Force -ErrorAction SilentlyContinue
-        }
-    }
-
+    # Do not use the PowerShell-invoked curl.exe here. Windows PowerShell 5.1
+    # can surface native stderr as NativeCommandError when ErrorActionPreference
+    # is Stop, even when curl itself is working normally.
     $bits = Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue
     if ($bits) {
         try {
             Start-BitsTransfer -Source $Url -Destination $Destination -DisplayName 'Lazy Human'
             if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
-        } catch {}
+        } catch {
+            Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+        }
     }
 
+    # .NET WebClient is available on Windows PowerShell 5.1 and avoids the
+    # native-command stderr problem entirely.
     for ($i=1; $i -le 3; $i++) {
+        try {
+            $client = New-Object System.Net.WebClient
+            $client.Headers['User-Agent'] = 'Lazy-Human-Installer/1.0'
+            $client.DownloadFile($Url, $Destination)
+            $client.Dispose()
+            if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
+        } catch {
+            try { $client.Dispose() } catch {}
+            Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+            if ($i -lt 3) { Start-Sleep -Seconds 2 }
+        }
+    }
+
+    # Final fallback for environments where WebClient is blocked.
+    for ($i=1; $i -le 2; $i++) {
         try {
             Invoke-WebRequest -Uri $Url -OutFile $Destination -UseBasicParsing -TimeoutSec 900
             if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
         } catch {
             Remove-Item $Destination -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 2
+            if ($i -lt 2) { Start-Sleep -Seconds 2 }
         }
     }
 
-    throw "Unable to download $Url"
+    throw "Unable to download $Url. Check your network, VPN, proxy, or security software."
 }
 
 function Install-Exe([string]$Url,[string]$FileName,[string]$Arguments) {
