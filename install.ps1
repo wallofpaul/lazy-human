@@ -1,0 +1,261 @@
+#requires -Version 5.1
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+
+$Workspace = 'C:\Code'
+$TempDir = Join-Path $env:TEMP 'LazyHuman'
+$LazyHumanDir = Join-Path $env:USERPROFILE '.lazyhuman'
+$BinDir = Join-Path $LazyHumanDir 'bin'
+
+function Step([string]$Text) { Write-Host "`n>>> $Text" -ForegroundColor Cyan }
+function Ok([string]$Text) { Write-Host "    [OK] $Text" -ForegroundColor Green }
+function Skip([string]$Text) { Write-Host "    [SKIP] $Text" -ForegroundColor DarkGray }
+function Warn([string]$Text) { Write-Host "    [!] $Text" -ForegroundColor Yellow }
+
+function Refresh-Path {
+    $machine = [Environment]::GetEnvironmentVariable('Path','Machine')
+    $user = [Environment]::GetEnvironmentVariable('Path','User')
+    $env:Path = "$machine;$user"
+}
+
+function Have-Command([string]$Name) {
+    return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
+function Download-File {
+    param([string]$Url,[string]$Destination)
+
+    if (Test-Path $Destination) { Remove-Item $Destination -Force -ErrorAction SilentlyContinue }
+    Write-Host "    Downloading $Url" -ForegroundColor DarkGray
+
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        & curl.exe --fail --location --retry 5 --retry-delay 2 --connect-timeout 30 --max-time 900 --output $Destination $Url
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
+    }
+
+    $bits = Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue
+    if ($bits) {
+        try {
+            Start-BitsTransfer -Source $Url -Destination $Destination -DisplayName 'Lazy Human'
+            if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
+        } catch {}
+    }
+
+    for ($i=1; $i -le 3; $i++) {
+        try {
+            Invoke-WebRequest -Uri $Url -OutFile $Destination -UseBasicParsing -TimeoutSec 900
+            if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
+        } catch {
+            Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+        }
+    }
+
+    throw "Unable to download $Url"
+}
+
+function Install-Exe([string]$Url,[string]$FileName,[string]$Arguments) {
+    $file = Join-Path $TempDir $FileName
+    Download-File $Url $file
+    $p = Start-Process -FilePath $file -ArgumentList $Arguments -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "Installer failed: $FileName (exit $($p.ExitCode))" }
+    Remove-Item $file -Force -ErrorAction SilentlyContinue
+}
+
+Clear-Host
+Write-Host '============================================================' -ForegroundColor Magenta
+Write-Host '                    LAZY HUMAN' -ForegroundColor Magenta
+Write-Host '               Windows 11 Installer' -ForegroundColor Magenta
+Write-Host '============================================================' -ForegroundColor Magenta
+Write-Host ''
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($identity)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host 'Administrator permission is required. Restarting...' -ForegroundColor Yellow
+    $script = $MyInvocation.MyCommand.Path
+    if (-not $script) { throw 'Save install.ps1 locally if the shell cannot relaunch the piped script.' }
+    Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$script`""
+    exit
+}
+Ok 'Administrator privileges'
+
+Step 'Checking Windows'
+$os = Get-CimInstance Win32_OperatingSystem
+Ok "$($os.Caption) $($os.Version)"
+if (-not [Environment]::Is64BitOperatingSystem) { throw '64-bit Windows is required.' }
+Ok '64-bit Windows'
+
+New-Item -ItemType Directory -Path $TempDir,$Workspace,$LazyHumanDir,$BinDir -Force | Out-Null
+
+Step 'Checking Git'
+Refresh-Path
+if (Have-Command 'git') { Ok 'Git already installed' }
+else {
+    Install-Exe 'https://github.com/git-for-windows/git/releases/latest/download/Git-64-bit.exe' 'Git-64-bit.exe' '/VERYSILENT /NORESTART /NOCANCEL /SP- /CLOSEAPPLICATIONS'
+    Refresh-Path
+    Ok 'Git installed'
+}
+
+Step 'Checking Visual Studio Code'
+$codeExe = @(
+    "$env:LOCALAPPDATA\Programs\Microsoft VS Code\Code.exe",
+    "$env:ProgramFiles\Microsoft VS Code\Code.exe"
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($codeExe) { Ok 'VS Code already installed' }
+else {
+    $codeInstaller = Join-Path $TempDir 'VSCodeSetup.exe'
+    Download-File 'https://update.code.visualstudio.com/latest/win32-x64-user/stable' $codeInstaller
+    $p = Start-Process $codeInstaller -ArgumentList '/VERYSILENT /NORESTART /MERGETASKS="addcontextmenufiles,addcontextmenufolders,addtopath"' -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "VS Code installer failed (exit $($p.ExitCode))" }
+    Remove-Item $codeInstaller -Force -ErrorAction SilentlyContinue
+    Refresh-Path
+    Ok 'VS Code installed'
+}
+
+Step 'Checking PowerShell 7'
+Refresh-Path
+if (Have-Command 'pwsh') { Ok 'PowerShell 7 already installed' }
+else {
+    $psInstaller = Join-Path $TempDir 'PowerShell-7-win-x64.msi'
+    Download-File 'https://github.com/PowerShell/PowerShell/releases/latest/download/PowerShell-7-win-x64.msi' $psInstaller
+    $p = Start-Process msiexec.exe -ArgumentList "/i `"$psInstaller`" /qn /norestart" -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "PowerShell 7 installer failed (exit $($p.ExitCode))" }
+    Remove-Item $psInstaller -Force -ErrorAction SilentlyContinue
+    Refresh-Path
+    Ok 'PowerShell 7 installed'
+}
+
+Step 'Installing OpenAI Codex'
+Refresh-Path
+if (Have-Command 'codex') { Ok 'Codex already installed' }
+else {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://chatgpt.com/codex/install.ps1 | iex"
+    Refresh-Path
+    if (Have-Command 'codex') { Ok 'Codex installed' }
+    else { Warn 'Codex installer completed but codex is not yet visible in this shell. Open a new terminal and run codex.' }
+}
+
+Step 'Creating workspace'
+New-Item -ItemType Directory -Path $Workspace -Force | Out-Null
+Ok $Workspace
+
+$readme = @'
+# Lazy Human Code
+
+This workspace was created by Lazy Human.
+
+## Start Codex
+
+```powershell
+cd C:\Code
+codex
+```
+
+## Start VS Code
+
+```powershell
+cd C:\Code
+code .
+```
+
+## Lazy Human commands
+
+```powershell
+lazyhuman code
+lazyhuman codex
+lazyhuman help
+```
+'@
+$readmePath = Join-Path $Workspace 'README.md'
+if (-not (Test-Path $readmePath)) { Set-Content $readmePath $readme -Encoding UTF8; Ok 'README.md created' } else { Skip 'README.md already exists' }
+
+$gitignore = @'
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# VS Code
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Node
+node_modules/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build
+build/
+dist/
+out/
+
+# Logs
+*.log
+'@
+$gitignorePath = Join-Path $Workspace '.gitignore'
+if (-not (Test-Path $gitignorePath)) { Set-Content $gitignorePath $gitignore -Encoding UTF8; Ok '.gitignore created' } else { Skip '.gitignore already exists' }
+
+Step 'Configuring Git defaults'
+if (Have-Command 'git') {
+    git config --global init.defaultBranch main
+    git config --global core.autocrlf true
+    Ok 'Git defaults configured'
+}
+
+$helper = @'
+param([Parameter(Position=0)][string]$Action='help')
+$Workspace='C:\Code'
+switch ($Action.ToLower()) {
+  'code'  { Set-Location $Workspace; code .; break }
+  'codex' { Set-Location $Workspace; codex; break }
+  'open'  { Set-Location $Workspace; code .; break }
+  'help'  {
+    Write-Host ''
+    Write-Host 'LAZY HUMAN' -ForegroundColor Magenta
+    Write-Host '  lazyhuman code   - open C:\Code in VS Code'
+    Write-Host '  lazyhuman codex  - start Codex in C:\Code'
+    Write-Host '  lazyhuman help   - show this help'
+    Write-Host ''
+    break
+  }
+  default { Write-Host "Unknown command: $Action" -ForegroundColor Yellow; Write-Host 'Try: lazyhuman help' }
+}
+'@
+Set-Content (Join-Path $LazyHumanDir 'LazyHuman.ps1') $helper -Encoding UTF8
+$cmd = '@echo off' + "`r`n" + 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\.lazyhuman\LazyHuman.ps1" %*'
+Set-Content (Join-Path $BinDir 'lazyhuman.cmd') $cmd -Encoding ASCII
+$userPath = [Environment]::GetEnvironmentVariable('Path','User')
+if (-not (($userPath -split ';') -contains $BinDir)) {
+    [Environment]::SetEnvironmentVariable('Path', (($userPath.TrimEnd(';') + ';' + $BinDir).TrimStart(';')), 'User')
+}
+Refresh-Path
+Ok 'lazyhuman command installed'
+
+Remove-Item $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+
+Write-Host ''
+Write-Host '============================================================' -ForegroundColor Green
+Write-Host '                 LAZY HUMAN READY' -ForegroundColor Green
+Write-Host '============================================================' -ForegroundColor Green
+Write-Host ''
+Write-Host 'Workspace: C:\Code' -ForegroundColor Cyan
+Write-Host ''
+Write-Host 'Try:' -ForegroundColor Cyan
+Write-Host '  lazyhuman codex' -ForegroundColor Yellow
+Write-Host ''
+Write-Host 'Microsoft Store: NOT USED.' -ForegroundColor Green
