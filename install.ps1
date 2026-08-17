@@ -27,25 +27,17 @@ function Have-Command([string]$Name) {
 
 function Download-File {
     param([string]$Url,[string]$Destination)
-
     if (Test-Path $Destination) { Remove-Item $Destination -Force -ErrorAction SilentlyContinue }
     Write-Host "    Downloading $Url" -ForegroundColor DarkGray
 
-    # Do not use the PowerShell-invoked curl.exe here. Windows PowerShell 5.1
-    # can surface native stderr as NativeCommandError when ErrorActionPreference
-    # is Stop, even when curl itself is working normally.
     $bits = Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue
     if ($bits) {
         try {
             Start-BitsTransfer -Source $Url -Destination $Destination -DisplayName 'Lazy Human'
             if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
-        } catch {
-            Remove-Item $Destination -Force -ErrorAction SilentlyContinue
-        }
+        } catch { Remove-Item $Destination -Force -ErrorAction SilentlyContinue }
     }
 
-    # .NET WebClient is available on Windows PowerShell 5.1 and avoids the
-    # native-command stderr problem entirely.
     for ($i=1; $i -le 3; $i++) {
         try {
             $client = New-Object System.Net.WebClient
@@ -60,7 +52,6 @@ function Download-File {
         }
     }
 
-    # Final fallback for environments where WebClient is blocked.
     for ($i=1; $i -le 2; $i++) {
         try {
             Invoke-WebRequest -Uri $Url -OutFile $Destination -UseBasicParsing -TimeoutSec 900
@@ -71,7 +62,7 @@ function Download-File {
         }
     }
 
-    throw "Unable to download $Url. Check your network, VPN, proxy, or security software."
+    throw "Unable to download $Url."
 }
 
 function Install-Exe([string]$Url,[string]$FileName,[string]$Arguments) {
@@ -112,7 +103,10 @@ Step 'Checking Git'
 Refresh-Path
 if (Have-Command 'git') { Ok 'Git already installed' }
 else {
-    Install-Exe 'https://github.com/git-for-windows/git/releases/latest/download/Git-64-bit.exe' 'Git-64-bit.exe' '/VERYSILENT /NORESTART /NOCANCEL /SP- /CLOSEAPPLICATIONS'
+    # Git's official site currently lists 2.55.0(3) as the latest maintained x64 build.
+    # Use the versioned GitHub release asset rather than the non-existent generic
+    # "releases/latest/download/Git-64-bit.exe" alias.
+    Install-Exe 'https://github.com/git-for-windows/git/releases/download/v2.55.0.windows.1/Git-2.55.0-64-bit.exe' 'Git-2.55.0-64-bit.exe' '/VERYSILENT /NORESTART /NOCANCEL /SP- /CLOSEAPPLICATIONS'
     Refresh-Path
     Ok 'Git installed'
 }
