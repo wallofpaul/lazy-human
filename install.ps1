@@ -31,22 +31,15 @@ function Find-CodeExe {
         "$env:ProgramFiles\Microsoft VS Code\Code.exe",
         "${env:ProgramFiles(x86)}\Microsoft VS Code\Code.exe"
     )
-
-    # If VS Code is currently running, ask Windows where that exact executable lives.
     try {
         $running = Get-Process -Name Code -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path } |
-            Select-Object -First 1 -ExpandProperty Path
+            Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path
         if ($running) { $candidates += $running }
     } catch {}
-
-    # Check PATH as a final lightweight fallback.
     try {
         $cmd = Get-Command code.exe -ErrorAction SilentlyContinue
         if ($cmd -and $cmd.Source) { $candidates += $cmd.Source }
     } catch {}
-
-    # Check normal Windows uninstall registration, including per-user installs.
     $uninstallRoots = @(
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -62,7 +55,6 @@ function Find-CodeExe {
                 }
         } catch {}
     }
-
     foreach ($candidate in ($candidates | Where-Object { $_ } | Select-Object -Unique)) {
         $clean = $candidate.Trim('"')
         if (Test-Path -LiteralPath $clean -PathType Leaf) { return $clean }
@@ -74,9 +66,6 @@ function Download-File {
     param([string]$Url,[string]$Destination)
     if (Test-Path $Destination) { Remove-Item $Destination -Force -ErrorAction SilentlyContinue }
     Write-Host "    Downloading $Url" -ForegroundColor DarkGray
-
-    # Prefer Invoke-WebRequest: it works well with Windows PowerShell 5.1 and
-    # avoids native curl stderr and BITS jobs that can wait indefinitely on some CDNs.
     for ($i=1; $i -le 2; $i++) {
         try {
             Invoke-WebRequest -Uri $Url -OutFile $Destination -UseBasicParsing -TimeoutSec 900
@@ -86,8 +75,6 @@ function Download-File {
             if ($i -lt 2) { Start-Sleep -Seconds 2 }
         }
     }
-
-    # .NET fallback for older or unusual PowerShell networking environments.
     for ($i=1; $i -le 2; $i++) {
         try {
             $client = New-Object System.Net.WebClient
@@ -101,9 +88,6 @@ function Download-File {
             if ($i -lt 2) { Start-Sleep -Seconds 2 }
         }
     }
-
-    # Last resort: BITS. Kept last because some CDN downloads can leave a BITS
-    # transfer apparently active for a long time.
     try {
         $bits = Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue
         if ($bits) {
@@ -111,7 +95,6 @@ function Download-File {
             if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
         }
     } catch { Remove-Item $Destination -Force -ErrorAction SilentlyContinue }
-
     throw "Unable to download $Url."
 }
 
@@ -178,8 +161,8 @@ Step 'Checking PowerShell 7'
 Refresh-Path
 if (Have-Command 'pwsh') { Ok 'PowerShell 7 already installed' }
 else {
-    $psInstaller = Join-Path $TempDir 'PowerShell-7-win-x64.msi'
-    Download-File 'https://github.com/PowerShell/PowerShell/releases/latest/download/PowerShell-7-win-x64.msi' $psInstaller
+    $psInstaller = Join-Path $TempDir 'PowerShell-7.6.4-win-x64.msi'
+    Download-File 'https://github.com/PowerShell/PowerShell/releases/download/v7.6.4/PowerShell-7.6.4-win-x64.msi' $psInstaller
     $p = Start-Process msiexec.exe -ArgumentList "/i `"$psInstaller`" /qn /norestart" -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "PowerShell 7 installer failed (exit $($p.ExitCode))" }
     Remove-Item $psInstaller -Force -ErrorAction SilentlyContinue
