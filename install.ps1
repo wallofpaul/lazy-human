@@ -31,10 +31,20 @@ function Download-File {
     if (Test-Path $Destination) { Remove-Item $Destination -Force -ErrorAction SilentlyContinue }
     Write-Host "    Downloading $Url" -ForegroundColor DarkGray
 
+    # PowerShell 5.1 can treat native stderr as a terminating error when
+    # $ErrorActionPreference is Stop. Keep curl's progress/errors out of the
+    # PowerShell error stream and inspect its exit code ourselves.
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
     if ($curl) {
-        & curl.exe --fail --location --retry 5 --retry-delay 2 --connect-timeout 30 --max-time 900 --output $Destination $Url
-        if ($LASTEXITCODE -eq 0 -and (Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
+        $curlLog = Join-Path $TempDir 'curl.log'
+        & curl.exe --fail --location --retry 5 --retry-delay 2 --connect-timeout 30 --max-time 900 --output $Destination $Url 2>$curlLog
+        $curlExit = $LASTEXITCODE
+        if ($curlExit -eq 0 -and (Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
+        if (Test-Path $curlLog) {
+            $curlError = (Get-Content $curlLog -Raw -ErrorAction SilentlyContinue).Trim()
+            if ($curlError) { Write-Host "    curl: $curlError" -ForegroundColor DarkGray }
+            Remove-Item $curlLog -Force -ErrorAction SilentlyContinue
+        }
     }
 
     $bits = Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue
