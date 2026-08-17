@@ -25,33 +25,58 @@ function Have-Command([string]$Name) {
     return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
 }
 
+function Find-CodeExe {
+    $candidates = @(
+        "$env:LOCALAPPDATA\Programs\Microsoft VS Code\Code.exe",
+        "$env:ProgramFiles\Microsoft VS Code\Code.exe",
+        "${env:ProgramFiles(x86)}\Microsoft VS Code\Code.exe"
+    )
+
+    # If VS Code is currently running, ask Windows where that exact executable lives.
+    try {
+        $running = Get-Process -Name Code -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path } |
+            Select-Object -First 1 -ExpandProperty Path
+        if ($running) { $candidates += $running }
+    } catch {}
+
+    # Check PATH as a final lightweight fallback.
+    try {
+        $cmd = Get-Command code.exe -ErrorAction SilentlyContinue
+        if ($cmd -and $cmd.Source) { $candidates += $cmd.Source }
+    } catch {}
+
+    # Check normal Windows uninstall registration, including per-user installs.
+    $uninstallRoots = @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    foreach ($root in $uninstallRoots) {
+        try {
+            Get-ItemProperty $root -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -like 'Microsoft Visual Studio Code*' } |
+                ForEach-Object {
+                    if ($_.InstallLocation) { $candidates += (Join-Path $_.InstallLocation 'Code.exe') }
+                    if ($_.DisplayIcon) { $candidates += ($_.DisplayIcon -replace ',\d+$','') }
+                }
+        } catch {}
+    }
+
+    foreach ($candidate in ($candidates | Where-Object { $_ } | Select-Object -Unique)) {
+        $clean = $candidate.Trim('"')
+        if (Test-Path -LiteralPath $clean -PathType Leaf) { return $clean }
+    }
+    return $null
+}
+
 function Download-File {
     param([string]$Url,[string]$Destination)
     if (Test-Path $Destination) { Remove-Item $Destination -Force -ErrorAction SilentlyContinue }
     Write-Host "    Downloading $Url" -ForegroundColor DarkGray
 
-    $bits = Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue
-    if ($bits) {
-        try {
-            Start-BitsTransfer -Source $Url -Destination $Destination -DisplayName 'Lazy Human'
-            if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
-        } catch { Remove-Item $Destination -Force -ErrorAction SilentlyContinue }
-    }
-
-    for ($i=1; $i -le 3; $i++) {
-        try {
-            $client = New-Object System.Net.WebClient
-            $client.Headers['User-Agent'] = 'Lazy-Human-Installer/1.0'
-            $client.DownloadFile($Url, $Destination)
-            $client.Dispose()
-            if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
-        } catch {
-            try { $client.Dispose() } catch {}
-            Remove-Item $Destination -Force -ErrorAction SilentlyContinue
-            if ($i -lt 3) { Start-Sleep -Seconds 2 }
-        }
-    }
-
+    # Prefer Invoke-WebRequest: it works well with Windows PowerShell 5.1 and
+    # avoids native curl stderr and BITS jobs that can wait indefinitely on some CDNs.
     for ($i=1; $i -le 2; $i++) {
         try {
             Invoke-WebRequest -Uri $Url -OutFile $Destination -UseBasicParsing -TimeoutSec 900
@@ -61,6 +86,31 @@ function Download-File {
             if ($i -lt 2) { Start-Sleep -Seconds 2 }
         }
     }
+
+    # .NET fallback for older or unusual PowerShell networking environments.
+    for ($i=1; $i -le 2; $i++) {
+        try {
+            $client = New-Object System.Net.WebClient
+            $client.Headers['User-Agent'] = 'Lazy-Human-Installer/1.0'
+            $client.DownloadFile($Url, $Destination)
+            $client.Dispose()
+            if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
+        } catch {
+            try { $client.Dispose() } catch {}
+            Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+            if ($i -lt 2) { Start-Sleep -Seconds 2 }
+        }
+    }
+
+    # Last resort: BITS. Kept last because some CDN downloads can leave a BITS
+    # transfer apparently active for a long time.
+    try {
+        $bits = Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue
+        if ($bits) {
+            Start-BitsTransfer -Source $Url -Destination $Destination -DisplayName 'Lazy Human'
+            if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0) { return }
+        }
+    } catch { Remove-Item $Destination -Force -ErrorAction SilentlyContinue }
 
     throw "Unable to download $Url."
 }
@@ -103,20 +153,17 @@ Step 'Checking Git'
 Refresh-Path
 if (Have-Command 'git') { Ok 'Git already installed' }
 else {
-    # Git's official site currently lists 2.55.0(3) as the latest maintained x64 build.
-    # Use the versioned GitHub release asset rather than the non-existent generic
-    # "releases/latest/download/Git-64-bit.exe" alias.
     Install-Exe 'https://github.com/git-for-windows/git/releases/download/v2.55.0.windows.1/Git-2.55.0-64-bit.exe' 'Git-2.55.0-64-bit.exe' '/VERYSILENT /NORESTART /NOCANCEL /SP- /CLOSEAPPLICATIONS'
     Refresh-Path
     Ok 'Git installed'
 }
 
 Step 'Checking Visual Studio Code'
-$codeExe = @(
-    "$env:LOCALAPPDATA\Programs\Microsoft VS Code\Code.exe",
-    "$env:ProgramFiles\Microsoft VS Code\Code.exe"
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
-if ($codeExe) { Ok 'VS Code already installed' }
+$codeExe = Find-CodeExe
+if ($codeExe) {
+    try { $codeVersion = (Get-Item $codeExe).VersionInfo.ProductVersion } catch { $codeVersion = $null }
+    if ($codeVersion) { Ok "VS Code already installed ($codeVersion)" } else { Ok 'VS Code already installed' }
+}
 else {
     $codeInstaller = Join-Path $TempDir 'VSCodeSetup.exe'
     Download-File 'https://update.code.visualstudio.com/latest/win32-x64-user/stable' $codeInstaller
