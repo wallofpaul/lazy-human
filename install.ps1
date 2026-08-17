@@ -32,8 +32,7 @@ function Find-CodeExe {
         "${env:ProgramFiles(x86)}\Microsoft VS Code\Code.exe"
     )
     try {
-        $running = Get-Process -Name Code -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path
+        $running = Get-Process -Name Code -ErrorAction SilentlyContinue | Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path
         if ($running) { $candidates += $running }
     } catch {}
     try {
@@ -159,15 +158,29 @@ else {
 
 Step 'Checking PowerShell 7'
 Refresh-Path
-if (Have-Command 'pwsh') { Ok 'PowerShell 7 already installed' }
+if (Have-Command 'pwsh') {
+    try { $psVersion = & pwsh -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' } catch { $psVersion = $null }
+    if ($psVersion) { Ok "PowerShell 7 already installed ($psVersion)" } else { Ok 'PowerShell 7 already installed' }
+}
 else {
-    $psInstaller = Join-Path $TempDir 'PowerShell-7.6.4-win-x64.msi'
-    Download-File 'https://github.com/PowerShell/PowerShell/releases/download/v7.6.4/PowerShell-7.6.4-win-x64.msi' $psInstaller
+    # Resolve the current official PowerShell release through GitHub's release API.
+    # This avoids relying on the unreliable latest/download asset alias.
+    $releaseApi = 'https://api.github.com/repos/PowerShell/PowerShell/releases/latest'
+    $headers = @{ 'User-Agent' = 'Lazy-Human-Installer/1.0' }
+    try {
+        $release = Invoke-RestMethod -Uri $releaseApi -Headers $headers -TimeoutSec 60
+        $asset = $release.assets | Where-Object { $_.name -match '^PowerShell-[0-9.]+-win-x64\.msi$' } | Select-Object -First 1
+        if (-not $asset) { throw 'No current Windows x64 PowerShell MSI was found in the latest release.' }
+        $psInstaller = Join-Path $TempDir $asset.name
+        Download-File $asset.browser_download_url $psInstaller
+    } catch {
+        throw "Unable to locate the current PowerShell 7 Windows x64 installer: $($_.Exception.Message)"
+    }
     $p = Start-Process msiexec.exe -ArgumentList "/i `"$psInstaller`" /qn /norestart" -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "PowerShell 7 installer failed (exit $($p.ExitCode))" }
     Remove-Item $psInstaller -Force -ErrorAction SilentlyContinue
     Refresh-Path
-    Ok 'PowerShell 7 installed'
+    if (Have-Command 'pwsh') { Ok 'PowerShell 7 installed' } else { throw 'PowerShell 7 installer completed, but pwsh is not visible in PATH.' }
 }
 
 Step 'Installing OpenAI Codex'
